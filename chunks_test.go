@@ -1,4 +1,4 @@
-package main
+package brc
 
 import (
 	"fmt"
@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+
+	"brc-go/internal/station"
 )
 
 func TestSplitFileIntoChunksPreservesInput(t *testing.T) {
@@ -47,8 +49,8 @@ func TestParallelAggregation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertStats(t, result, "Alpha", Stats{Count: 3, Min: -10, Max: 30, Sum: 30})
-	assertStats(t, result, "Bravo", Stats{Count: 2, Min: -25, Max: 45, Sum: 20})
+	assertStats(t, result, "Alpha", station.Stats{Count: 3, Min: -10, Max: 30, Sum: 30})
+	assertStats(t, result, "Bravo", station.Stats{Count: 2, Min: -25, Max: 45, Sum: 20})
 }
 
 func TestAggregationIsIndependentOfWorkerCount(t *testing.T) {
@@ -82,7 +84,7 @@ func TestProcessChunkIncludesFinalRecordWithoutNewline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertStats(t, table, "Alpha", Stats{Count: 1, Min: 10, Max: 10, Sum: 10})
+	assertStats(t, table, "Alpha", station.Stats{Count: 1, Min: 10, Max: 10, Sum: 10})
 }
 
 func TestProcessChunkPreservesStateAcrossReads(t *testing.T) {
@@ -90,8 +92,8 @@ func TestProcessChunkPreservesStateAcrossReads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertStats(t, table, "Alpha", Stats{Count: 1, Min: -123, Max: -123, Sum: -123})
-	assertStats(t, table, "Bravo", Stats{Count: 1, Min: 45, Max: 45, Sum: 45})
+	assertStats(t, table, "Alpha", station.Stats{Count: 1, Min: -123, Max: -123, Sum: -123})
+	assertStats(t, table, "Bravo", station.Stats{Count: 1, Min: 45, Max: 45, Sum: 45})
 }
 
 func TestStationHashAcrossWordBoundaries(t *testing.T) {
@@ -104,42 +106,7 @@ func TestStationHashAcrossWordBoundaries(t *testing.T) {
 		t.Fatal(err)
 	}
 	for length := 1; length <= 100; length++ {
-		assertStats(t, table, strings.Repeat("a", length), Stats{Count: 1, Min: 10, Max: 10, Sum: 10})
-	}
-}
-
-func TestWriteResultsUsesCanonicalRounding(t *testing.T) {
-	input := "NegativeTie;-0.1\nNegativeTie;0.0\n" +
-		"NegativeZero;-0.1\nNegativeZero;0.0\nNegativeZero;0.0\n" +
-		"PositiveTie;0.2\nPositiveTie;0.3\n"
-	table, err := processChunk(strings.NewReader(input))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var output strings.Builder
-	if err := writeResults(&output, table); err != nil {
-		t.Fatal(err)
-	}
-	want := "{NegativeTie=-0.1/0.0/0.0, NegativeZero=-0.1/0.0/0.0, PositiveTie=0.2/0.3/0.3}\n"
-	if output.String() != want {
-		t.Errorf("output = %q, want %q", output.String(), want)
-	}
-}
-
-func TestWriteResultsUsesJavaStringOrder(t *testing.T) {
-	table, err := processChunk(strings.NewReader("\ue000;1.0\n\U00010000;2.0\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var output strings.Builder
-	if err := writeResults(&output, table); err != nil {
-		t.Fatal(err)
-	}
-	want := "{\U00010000=2.0/2.0/2.0, \ue000=1.0/1.0/1.0}\n"
-	if output.String() != want {
-		t.Errorf("output = %q, want %q", output.String(), want)
+		assertStats(t, table, strings.Repeat("a", length), station.Stats{Count: 1, Min: 10, Max: 10, Sum: 10})
 	}
 }
 
@@ -160,9 +127,9 @@ func writeMeasurementsFile(t *testing.T, data string) *os.File {
 	return file
 }
 
-func assertStats(t *testing.T, table *HashTable, station string, want Stats) {
+func assertStats(t *testing.T, table *station.Table, name string, want station.Stats) {
 	t.Helper()
-	if got := table.Get([]byte(station)); got != want {
-		t.Errorf("%s stats = %+v, want %+v", station, got, want)
+	if got := table.Get([]byte(name)); got != want {
+		t.Errorf("%s stats = %+v, want %+v", name, got, want)
 	}
 }
