@@ -22,6 +22,8 @@ coverage.*
 *.coverprofile
 profile.cov
 *.pprof
+!/docs/profiles/portable-cpu.pprof
+!/docs/profiles/simd-cpu.pprof
 *.prof
 *.trace
 *.bench
