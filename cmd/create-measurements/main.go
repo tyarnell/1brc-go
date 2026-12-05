@@ -4,23 +4,33 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
-	"math/rand"
+	"math/rand/v2"
 	"os"
+	"runtime"
+	"simd"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-func checkArgs() (int, error) {
-	if len(os.Args) != 2 {
-		return 0, errors.New("Usage: create-measurements <positive integer number of records to create>")
+func checkArgs() (int, int, error) {
+	if len(os.Args) < 2 || len(os.Args) > 3 {
+		return 0, 0, errors.New("Usage: create-measurements <rows> [workers]")
 	}
 	numRowsStr := strings.ReplaceAll(os.Args[1], "_", "")
 	numRows, err := strconv.Atoi(numRowsStr)
 	if err != nil || numRows <= 0 {
-		return 0, errors.New("Argument must be a positive integer")
+		return 0, 0, errors.New("Argument must be a positive integer")
 	}
-	return numRows, nil
+	workers := min(8, runtime.GOMAXPROCS(0))
+	if len(os.Args) == 3 {
+		workers, err = strconv.Atoi(os.Args[2])
+		if err != nil || workers <= 0 {
+			return 0, 0, errors.New("worker count must be a positive integer")
+		}
+	}
+	return numRows, workers, nil
 }
 
 func buildWeatherStationNameList() ([]string, error) {
@@ -36,7 +46,7 @@ func buildWeatherStationNameList() ([]string, error) {
 		if strings.Contains(line, "#") {
 			continue
 		}
-		name := strings.Split(line, ";")[0]
+		name, _, _ := strings.Cut(line, ";")
 		stationSet[name] = struct{}{}
 	}
 	if err := scanner.Err(); err != nil {
@@ -91,50 +101,118 @@ func estimateFileSize(stationNames []string, numRows int) string {
 	return fmt.Sprintf("Estimated max file size is:  %s.", humanFileSize)
 }
 
-func buildTestData(stationNames []string, numRows int) error {
-	start := time.Now()
-	coldest := -99.9
-	hottest := 99.9
-	batchSize := 10000
-	chunks := numRows / batchSize
-	if numRows%batchSize != 0 {
-		chunks++
+// Each bin spans 0.05 degrees. Its midpoint rounds to the same tenth as
+// every interior value, preserving the half-weight endpoints and signed zero.
+const temperatureBins = 3996
+
+const rowsPerBatch = 16384
+
+type batch struct {
+	rows int
+	data []byte
+}
+
+func generateBatches(stations *[10000]string, temperatures *[temperatureBins]string, jobs <-chan batch, ready chan<- batch) {
+	// The upper 16 bits select a station. Accept an equal number of low-bit
+	// patterns for each temperature bin so both choices are uniform.
+	const packedRange = uint32(len(stations)) << 16
+	const validLow = temperatureBins << 4
+	lowHalf := simd.BroadcastUint32s(0xffff)
+	lanes := lowHalf.Len()
+	random := make([]uint32, lanes)
+	stationIndices := make([]uint32, lanes)
+	tempIndices := make([]uint32, lanes)
+	for chunk := range jobs {
+		for remaining := chunk.rows; remaining > 0; {
+			count := min(lanes, remaining)
+			for i := range random[:count] {
+				v := rand.Uint32N(packedRange)
+				for uint16(v) >= validLow {
+					v = rand.Uint32N(packedRange)
+				}
+				random[i] = v
+			}
+			values := simd.LoadUint32s(random)
+			values.ShiftAllRight(16).Store(stationIndices)
+			values.And(lowHalf).ShiftAllRight(4).Store(tempIndices)
+			for i := range count {
+				chunk.data = append(chunk.data, stations[stationIndices[i]]...)
+				chunk.data = append(chunk.data, temperatures[tempIndices[i]]...)
+			}
+			remaining -= count
+		}
+		ready <- chunk
 	}
+}
+
+func buildTestData(stationNames []string, numRows, workers int) error {
+	start := time.Now()
+	if len(stationNames) == 0 {
+		return errors.New("no weather stations found")
+	}
+	var stations [10000]string
+	for i := range stations {
+		stations[i] = stationNames[rand.IntN(len(stationNames))] + ";"
+	}
+	var temperatures [temperatureBins]string
+	for i := range temperatures {
+		temperatures[i] = fmt.Sprintf("%.1f\n", (float64(i)-1997.5)/20)
+	}
+
 	outputPath := "data/measurements.txt"
-	os.MkdirAll("data", 0755)
 	file, err := os.Create(outputPath)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
+
+	workers = min(workers, 1+(numRows-1)/rowsPerBatch)
+	jobs := make(chan batch, workers)
+	ready := make(chan batch, workers)
+	var group sync.WaitGroup
+	for range workers {
+		group.Go(func() { generateBatches(&stations, &temperatures, jobs, ready) })
+	}
+	defer func() {
+		close(jobs)
+		group.Wait()
+	}()
+
+	// Each outstanding batch owns one buffer. Reuse it after its write completes.
+	remaining := numRows
+	queue := func(buf []byte) {
+		rows := min(remaining, rowsPerBatch)
+		jobs <- batch{rows: rows, data: buf[:0]}
+		remaining -= rows
+	}
+	for range workers {
+		queue(make([]byte, 0, 16*rowsPerBatch))
+	}
 	progress := 0
-	station10k := make([]string, 10000)
-	for i := range station10k {
-		station10k[i] = stationNames[rand.Intn(len(stationNames))]
-	}
-	w := bufio.NewWriter(file)
-	for chunk := 0; chunk < chunks; chunk++ {
-		k := batchSize
-		if chunk == chunks-1 && numRows%batchSize != 0 {
-			k = numRows % batchSize
+	for written := 0; written < numRows; {
+		chunk := <-ready
+		if _, err := file.Write(chunk.data); err != nil {
+			file.Close()
+			return err
 		}
-		batch := make([]string, k)
-		for i := 0; i < k; i++ {
-			station := station10k[rand.Intn(len(station10k))]
-			temp := coldest + rand.Float64()*(hottest-coldest)
-			batch[i] = fmt.Sprintf("%s;%.1f", station, temp)
+		if remaining > 0 {
+			queue(chunk.data)
 		}
-		w.WriteString(strings.Join(batch, "\n") + "\n")
-		if (chunk+1)*100/chunks != progress {
-			progress = (chunk + 1) * 100 / chunks
-			bars := strings.Repeat("=", progress/2)
-			fmt.Printf("\r[%-50s] %d%%", bars, progress)
+		written += chunk.rows
+		percent := int(float64(written) / float64(numRows) * 100)
+		if percent != progress {
+			progress = percent
+			fmt.Printf("\r[%-50s] %d%%", strings.Repeat("=", progress/2), progress)
 		}
 	}
-	w.Flush()
+	if err := file.Close(); err != nil {
+		return err
+	}
 	fmt.Println()
 	elapsed := time.Since(start).Seconds()
-	stat, _ := os.Stat(outputPath)
+	stat, err := os.Stat(outputPath)
+	if err != nil {
+		return err
+	}
 	humanFileSize := convertBytes(float64(stat.Size()))
 	fmt.Println("Test data successfully written to data/measurements.txt")
 	fmt.Printf("Actual file size:  %s\n", humanFileSize)
@@ -143,7 +221,7 @@ func buildTestData(stationNames []string, numRows int) error {
 }
 
 func main() {
-	numRows, err := checkArgs()
+	numRows, workers, err := checkArgs()
 	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
@@ -154,7 +232,7 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println(estimateFileSize(stationNames, numRows))
-	err = buildTestData(stationNames, numRows)
+	err = buildTestData(stationNames, numRows, workers)
 	if err != nil {
 		fmt.Println("Error building test data:", err)
 		os.Exit(1)
