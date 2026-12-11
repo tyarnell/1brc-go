@@ -27,3 +27,6 @@ tidy:
 
 fix:
 	GOEXPERIMENT=simd go fix ./...
+
+clean:
+	rm -rf ./bin
